@@ -8,7 +8,7 @@ import time
 import scipy
 
 numit = 20000
-batch = 10000
+batch = 50000
 printevery = 1000
 cx = False
 
@@ -39,35 +39,17 @@ def tensor_sum(*Ts):
 def schonhage(u,v):
     return tensor_sum(matrixmult(2*u,v,1), matrixmult(v,2,u), matrixmult(1,u,2*v))
     
-r = 21
-T = schonhage(2,2)
+# T = schonhage(2,3)
+r = 5
+T = matrixmult(2,2,2)
 if cx:
     T = T.astype('complex64')
     
-def tight_weight(T):
-    from sage.all import matrix,ZZ
-    a,b,c = T.shape
-    I,J,K = np.nonzero(T)
-    eqs = []
-    for i,j,k in zip(I,J,K):
-        eqs.append([1 if e == i else 0 for e in range(a)] +\
-            [1 if e == j else 0 for e in range(b)] +\
-            [1 if e == k else 0 for e in range(c)])
-    tights = matrix(ZZ,eqs).right_kernel_matrix(basis='LLL')
-    # tights = np.array(tights[:,:a]), np.array(tights[:,a:a+b]), np.array(tights[:,a+b:])
-    # return tights
-    tights = [(t[:a],t[a:a+b],t[a+b:]) for t in tights]
-    M = matrix([[ta[i]+tb[j]+tc[k] for i,j,k in
-        product(range(a),range(b),range(c))] for ta,tb,tc in tights])
-    return np.array(M).reshape(len(tights),a,b,c)
-
-tight = tight_weight(T)
-
 def init(key):
     dshape = (tuple(jnp.zeros((d,r),jnp.complex64 if cx else jnp.float32) 
-                    for d in T.shape), None)
-    # dshape = (tuple(jnp.zeros((d,r),jnp.complex64 if cx else jnp.float32) 
-    #                 for d in T.shape), jnp.zeros(tight.shape[0]))
+                    for d in T.shape), 
+    jnp.zeros((r,r,r),jnp.complex64 if cx else jnp.float32)
+              )
     return optax.tree.random_like(key, dshape, jax.random.normal)
 
 key = jax.random.PRNGKey(np.random.randint(2**63))
@@ -75,18 +57,16 @@ key, rngc = jax.random.split(key)
 dect = jax.vmap(init)(jax.random.split(rngc,batch))
 
 @jax.jit
-def basic_loss(dect,temp):
+def basic_loss(dect):
     dec, t = dect
-    S = jnp.einsum('il,jl,kl->ijk', *dec)
+    S = jnp.einsum('IJK,iI,jJ,kK->ijk', \
+                   t.transpose((0,1,2)) + 
+                   t.transpose((0,2,1)) + 
+                   t.transpose((1,0,2)) + 
+                   t.transpose((1,2,0)) + 
+                   t.transpose((2,0,1)) + 
+                   t.transpose((2,1,0)), *dec)
     E = S-T
-    if t is not None:
-        t = jnp.where( temp == 0.0, jax.lax.stop_gradient(t), t)
-        tightexp = jnp.einsum('i,ijkl->jkl', t, tight)
-        influence = jnp.where( temp == 0.0, 
-                              jnp.where( tightexp <= 0.0, 1.0, 0.0 ),
-                              jnp.exp(-tightexp/temp) )
-                              # jax.nn.sigmoid(-tightexp/temp) )
-        E = E * influence
     return jnp.mean(jnp.real(E*E.conj()))
 
 cl_bound = 1
@@ -97,19 +77,13 @@ def clipped(x):
         return jnp.clip(x,min=-cl_bound,max=cl_bound)
 
 def loss_fn(dect,it,key):
-    dec,t = dect
     progress = it / numit
-    temp = 1.0
-    # temp = 0.0
-    # temp = 1 - 0.8*progress
-    # temp = jnp.where(1 - 1.1*progress >= 0.1, 1-1.1*progress, 0.0)
-    # temp = jnp.maximum(0.0,1 - 1.1*progress)
-    base_loss = basic_loss(dect,temp)
+    base_loss = basic_loss(dect)
     
     regularization_loss = 0.0
     descretization_loss = 0.0
-    for f in dec:
-        pass
+    # for f in dec:
+    #     pass
         
         # regularization_loss += 0.02 * jnp.where(progress < 1/3, 0.1 ** (progress*6), 0) * jnp.mean(optax.l2_loss(jnp.abs(f)))
         # regularization_loss += 0.1 * jnp.mean(optax.l2_loss(jnp.abs(f-clipped(f))))
@@ -129,7 +103,8 @@ def loss_fn(dect,it,key):
                     'descretization loss' : descretization_loss }
 
 start_learning_rate = 0.1
-optimizer = optax.adam(start_learning_rate)
+schedule = optax.schedules.cosine_decay_schedule(start_learning_rate, numit)
+optimizer = optax.adam(schedule)
 # optimizer = optax.adamw(start_learning_rate)
 # optimizer = optax.lbfgs(start_learning_rate)
 opt_state = jax.vmap(optimizer.init)(dect)
@@ -153,13 +128,10 @@ def extra_info(opt_state, loss, dect, info):
     info = jax.tree.map(lambda e: e[besti]*lossmult, info)
     info['example index'] = besti
     print(dect[0][0].shape)
-    loss_t0 = jax.vmap(basic_loss,in_axes=[0,None])(dect, 0.0)
+    loss_t0 = jax.vmap(basic_loss)(dect)
     info['base loss temp 0'] = loss_t0 * lossmult
-    dec, t = dect
-    maxabs = jax.vmap(lambda dec: jax.tree.reduce(jnp.maximum,jax.tree.map(lambda e: jnp.max(jnp.abs(e)), dec)))(dec)
+    maxabs = jax.vmap(lambda dec: jax.tree.reduce(jnp.maximum,jax.tree.map(lambda e: jnp.max(jnp.abs(e)), dec)))(dect)
     info['maximum coefficient'] = maxabs
-    if t is not None:
-        info['maximum coefficient t'] = jnp.max(jnp.abs(t),axis=1)
     info['worst batch loss'] = jnp.max(loss)*lossmult
     return info
 
@@ -176,7 +148,7 @@ for it in range(numit):
             print(desc.rjust(25), v)
         # dect = (jax.tree.map(lambda e: np.round(e*2)/2,dect[0]),dect[1])
 
-loss = jax.vmap(basic_loss,in_axes=[0,None])(dect,0.0)
+loss = jax.vmap(basic_loss)(dect) * T.size
 print(jnp.min(loss))
         
 # # dec_round = jax.tree.map(lambda x: jnp.round(x),full_dec)
